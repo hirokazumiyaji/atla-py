@@ -6,6 +6,8 @@ import re
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
+from atla.sql_scan import dialect_name, iter_sql_spans, scan_rules, strip_comments
+
 if TYPE_CHECKING:
     from atla.dialect import Dialect
 
@@ -31,230 +33,26 @@ _COPY = re.compile(
     r"(?:\s*\.\s*(?:\"[^\"]+\"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][\w$]*))?)",
     re.IGNORECASE,
 )
-_DOLLAR_TAG = re.compile(r"\$(?:[A-Za-z_]\w*)?\$")
 
 
-def _parse_single_quote(sql: str, start: int, mysql_mode: bool) -> int:
-    """Find the closing quote index of the single-quoted string literal starting at `start`."""
-    n = len(sql)
-    # PostgreSQL E'...' escape strings always use backslash escaping
-    is_pg_escape = (
-        start > 0
-        and sql[start - 1] in ("E", "e")
-        and (start == 1 or not (sql[start - 2].isalnum() or sql[start - 2] in ("_", "$")))
-    )
-    if is_pg_escape or mysql_mode:
-        i = start + 1
-        while i < n:
-            if sql[i] == "\\":
-                i += 2
-                continue
-            if sql[i] == "'":
-                if i + 1 < n and sql[i + 1] == "'":
-                    i += 2
-                    continue
-                return i
-            i += 1
-        return -1
-
-    # Standard SQL (PostgreSQL standard strings, SQLite): only '' escapes
-    i = start + 1
-    while i < n:
-        if sql[i] == "'":
-            if i + 1 < n and sql[i + 1] == "'":
-                i += 2
-                continue
-            return i
-        i += 1
-    return -1
-
-
-def _parse_double_quote(sql: str, start: int, mysql_mode: bool) -> int:
-    """Find closing quote index of double-quoted literal or identifier starting at `start`."""
-    n = len(sql)
-    i = start + 1
-    while i < n:
-        if mysql_mode and sql[i] == "\\":
-            i += 2
-            continue
-        if sql[i] == '"':
-            if i + 1 < n and sql[i + 1] == '"':
-                i += 2
-                continue
-            return i
-        i += 1
-    return -1
-
-
-def _parse_bracket_ident(sql: str, start: int) -> int:
-    """If [...] is a bracket-quoted identifier (SQLite/T-SQL), return closing index, else -1."""
-    n = len(sql)
-    i = start + 1
-    while i < n:
-        c = sql[i]
-        if c in ("'", '"', "`", "["):
-            # Nested quotes or brackets indicate array constructors or expressions
-            # (e.g. ARRAY['x]--', 'y']), not a bracket-quoted identifier.
-            return -1
-        if c == "]":
-            if i + 1 < n and sql[i + 1] == "]":
-                i += 2
-                continue
-            return i
-        i += 1
-    return -1
-
-
-def _strip_comments(sql: str, mysql_mode: bool) -> str:
-    """Strip SQL block (/* */) and line (--) comments while preserving literals."""
-    out: list[str] = []
-    i = 0
-    n = len(sql)
-    while i < n:
-        ch = sql[i]
-        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
-            end = sql.find("*/", i + 2)
-            if end == -1:
-                out.append(" ")
-                break
-            out.append(" ")
-            i = end + 2
-            continue
-        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
-            # In MySQL, -- starts a line comment only when followed by whitespace,
-            # a control character, or end-of-input (otherwise e.g. 1--1 is subtraction).
-            if i + 2 == n or sql[i + 2] in (" ", "\t", "\r", "\n"):
-                end = i + 2
-                while end < n and sql[end] not in ("\r", "\n"):
-                    end += 1
-                out.append(" ")
-                i = end
-                continue
-            elif not mysql_mode:
-                # In standard SQLite / PostgreSQL, -- starts a comment to the end of the line.
-                end = i + 2
-                while end < n and sql[end] not in ("\r", "\n"):
-                    end += 1
-                out.append(" ")
-                i = end
-                continue
-        if ch == "'":
-            end = _parse_single_quote(sql, i, mysql_mode)
-            if end != -1:
-                out.append(sql[i : end + 1])
-                i = end + 1
-                continue
-            out.append(ch)
-            i += 1
-            continue
-        if ch == '"':
-            end = _parse_double_quote(sql, i, mysql_mode)
-            if end != -1:
-                out.append(sql[i : end + 1])
-                i = end + 1
-                continue
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "`":
-            end = sql.find("`", i + 1)
-            while end != -1 and end + 1 < n and sql[end + 1] == "`":
-                end = sql.find("`", end + 2)
-            if end != -1:
-                out.append(sql[i : end + 1])
-                i = end + 1
-                continue
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "[":
-            end = _parse_bracket_ident(sql, i)
-            if end != -1:
-                out.append(sql[i : end + 1])
-                i = end + 1
-                continue
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "$":
-            if i == 0 or (not sql[i - 1].isalnum() and sql[i - 1] not in ("_", "$")):
-                m = _DOLLAR_TAG.match(sql, i)
-                if m:
-                    tag = m.group(0)
-                    end = sql.find(tag, i + len(tag))
-                    if end != -1:
-                        end_pos = end + len(tag)
-                        out.append(sql[i:end_pos])
-                        i = end_pos
-                        continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
-def _mask_parens(sql: str, mysql_mode: bool) -> str:
+def _mask_parens(sql: str, dialect: str | None) -> str:
     """Replace content within balanced parentheses with spaces to avoid false-positive clauses."""
     out: list[str] = []
     depth = 0
-    i = 0
-    n = len(sql)
-    while i < n:
-        ch = sql[i]
-        if ch == "'":
-            end = _parse_single_quote(sql, i, mysql_mode)
-            if end != -1:
-                length = end + 1 - i
-                out.append(" " * length if depth > 0 else sql[i : end + 1])
-                i = end + 1
-                continue
-        if ch == '"':
-            end = _parse_double_quote(sql, i, mysql_mode)
-            if end != -1:
-                length = end + 1 - i
-                out.append(" " * length if depth > 0 else sql[i : end + 1])
-                i = end + 1
-                continue
-        if ch == "`":
-            end = sql.find("`", i + 1)
-            while end != -1 and end + 1 < n and sql[end + 1] == "`":
-                end = sql.find("`", end + 2)
-            if end != -1:
-                length = end + 1 - i
-                out.append(" " * length if depth > 0 else sql[i : end + 1])
-                i = end + 1
-                continue
-        if ch == "[":
-            end = _parse_bracket_ident(sql, i)
-            if end != -1:
-                length = end + 1 - i
-                out.append(" " * length if depth > 0 else sql[i : end + 1])
-                i = end + 1
-                continue
-            out.append(" " if depth > 0 else ch)
-            i += 1
+    for kind, text in iter_sql_spans(sql, scan_rules(dialect)):
+        if kind != "code":
+            out.append(" " * len(text) if depth > 0 else text)
             continue
-        if ch == "$":
-            if i == 0 or (not sql[i - 1].isalnum() and sql[i - 1] not in ("_", "$")):
-                m = _DOLLAR_TAG.match(sql, i)
-                if m:
-                    tag = m.group(0)
-                    end = sql.find(tag, i + len(tag))
-                    if end != -1:
-                        end_pos = end + len(tag)
-                        length = end_pos - i
-                        out.append(" " * length if depth > 0 else sql[i:end_pos])
-                        i = end_pos
-                        continue
-        if ch == "(":
-            depth += 1
-            out.append("(")
-        elif ch == ")":
-            if depth > 0:
-                depth -= 1
-            out.append(")")
-        else:
-            out.append(" " if depth > 0 else ch)
-        i += 1
+        for ch in text:
+            if ch == "(":
+                depth += 1
+                out.append("(")
+            elif ch == ")":
+                if depth > 0:
+                    depth -= 1
+                out.append(")")
+            else:
+                out.append(" " if depth > 0 else ch)
     return "".join(out)
 
 
@@ -268,27 +66,27 @@ def _strip_ident(raw: str) -> str:
     return next(g for g in match.groups() if g is not None)
 
 
-def _extract_with_mode(sql: str, mysql_mode: bool) -> tuple[str, str | None]:
-    cleaned = _strip_comments(sql, mysql_mode)
+def _extract_with_mode(sql: str, dialect: str | None) -> tuple[str, str | None]:
+    cleaned = strip_comments(sql, dialect)
     cleaned = _LEADING_WS.sub("", cleaned)
     upper = cleaned[:16].upper()
     if upper.startswith("WITH"):
         # CTEs embed their own FROM clauses; avoid attributing the wrong table.
         return "SELECT", None
     if upper.startswith("SELECT"):
-        masked = _mask_parens(cleaned, mysql_mode)
+        masked = _mask_parens(cleaned, dialect)
         match = _FROM.search(masked)
         return "SELECT", _strip_ident(match.group("table")) if match else None
     if upper.startswith("INSERT"):
-        masked = _mask_parens(cleaned, mysql_mode)
+        masked = _mask_parens(cleaned, dialect)
         match = _INTO.search(masked)
         return "INSERT", _strip_ident(match.group("table")) if match else None
     if upper.startswith("UPDATE"):
-        masked = _mask_parens(cleaned, mysql_mode)
+        masked = _mask_parens(cleaned, dialect)
         match = _UPDATE.search(masked)
         return "UPDATE", _strip_ident(match.group("table")) if match else None
     if upper.startswith("DELETE"):
-        masked = _mask_parens(cleaned, mysql_mode)
+        masked = _mask_parens(cleaned, dialect)
         match = _FROM.search(masked)
         return "DELETE", _strip_ident(match.group("table")) if match else None
     if upper.startswith("COPY"):
@@ -307,21 +105,20 @@ def _extract_with_mode(sql: str, mysql_mode: bool) -> tuple[str, str | None]:
 
 
 @lru_cache(maxsize=2048)
-def _extract_sql_meta_cached(sql: str, dialect_name: str | None) -> tuple[str, str | None]:
-    if dialect_name is not None:
-        is_mysql = dialect_name.lower() in ("mysql", "mariadb", "tidb")
-        return _extract_with_mode(sql, mysql_mode=is_mysql)
+def _extract_sql_meta_cached(sql: str, dialect: str | None) -> tuple[str, str | None]:
+    if dialect is not None:
+        return _extract_with_mode(sql, dialect)
 
     # Dialect not explicitly provided:
     # If query contains MySQL backtick identifier quotes, prefer MySQL mode.
     if "`" in sql:
-        return _extract_with_mode(sql, mysql_mode=True)
-    # Try standard SQL (PostgreSQL, SQLite) first
-    op, coll = _extract_with_mode(sql, mysql_mode=False)
+        return _extract_with_mode(sql, "mysql")
+    # Try the generic (PostgreSQL / SQLite) rules first
+    op, coll = _extract_with_mode(sql, None)
     if coll is not None:
         return op, coll
-    # Try MySQL escaping rules
-    op_mysql, coll_mysql = _extract_with_mode(sql, mysql_mode=True)
+    # Try MySQL escaping rules (``#`` comments, ``--`` whitespace, backslash)
+    op_mysql, coll_mysql = _extract_with_mode(sql, "mysql")
     if coll_mysql is not None:
         return op_mysql, coll_mysql
     return op, coll
@@ -332,11 +129,4 @@ def extract_sql_meta(
     dialect: Dialect | str | None = None,
 ) -> tuple[str, str | None]:
     """Return ``(operation_name, collection_name)`` for a SQL statement."""
-    dialect_name: str | None = None
-    if isinstance(dialect, str):
-        dialect_name = dialect
-    elif dialect is not None:
-        raw_name = getattr(dialect, "name", None)
-        if isinstance(raw_name, str):
-            dialect_name = raw_name
-    return _extract_sql_meta_cached(sql, dialect_name)
+    return _extract_sql_meta_cached(sql, dialect_name(dialect))

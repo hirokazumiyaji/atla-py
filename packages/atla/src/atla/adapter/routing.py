@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 from atla.adapter.base import DBAdapter, IsolationLevel, is_copy_adapter
 from atla.dialect import Dialect
+from atla.sql_scan import strip_comments
 
 # Postgres/MySQL row locks that must hit primary (incl. weaker / MySQL variants).
 _LOCK_CLAUSE = re.compile(
@@ -28,36 +29,12 @@ _WRITE_PREFIX = re.compile(
 _WRITE_IN_CTE = re.compile(r"\b(INSERT|UPDATE|DELETE|MERGE)\b", re.IGNORECASE)
 
 
-def _strip_leading_sql_comments(sql: str) -> str:
-    """Remove leading whitespace and ``--`` / ``/* */`` comments before verb matching."""
-    i = 0
-    n = len(sql)
-    while i < n:
-        ch = sql[i]
-        if ch.isspace():
-            i += 1
-            continue
-        if sql.startswith("--", i):
-            nl = sql.find("\n", i)
-            i = n if nl < 0 else nl + 1
-            continue
-        if sql.startswith("/*", i):
-            end = sql.find("*/", i + 2)
-            if end < 0:
-                return ""
-            i = end + 2
-            continue
-        break
-    return sql[i:]
-
-
 def _is_write_sql(sql: str) -> bool:
     """Return True for DML/DDL, including ``WITH … INSERT/UPDATE/DELETE``.
 
-    Leading SQL comments are stripped so ``/* … */ INSERT`` / ``-- …\\nUPDATE`` still
-    route to primary.
+    Expects SQL whose comments were already removed by ``strip_comments``.
     """
-    stripped = _strip_leading_sql_comments(sql)
+    stripped = sql.lstrip()
     if _WRITE_PREFIX.search(stripped):
         return True
     return stripped.upper().startswith("WITH") and _WRITE_IN_CTE.search(stripped) is not None
@@ -111,7 +88,8 @@ class RoutingAdapter:
         return self._replicas[next(self._rr)]
 
     def _read_target(self, sql: str) -> DBAdapter:
-        if _LOCK_CLAUSE.search(sql) or _is_write_sql(sql):
+        code = strip_comments(sql, getattr(self._primary, "dialect", None))
+        if _LOCK_CLAUSE.search(code) or _is_write_sql(code):
             return self._primary
         return self._pick_replica()
 
