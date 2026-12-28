@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 from atla.adapter.base import DBAdapter, IsolationLevel, is_copy_adapter
 from atla.dialect import Dialect
-from atla.sql_scan import strip_leading_sql_comments
+from atla.sql_scan import strip_comments
 
 # Postgres/MySQL row locks that must hit primary (incl. weaker / MySQL variants).
 _LOCK_CLAUSE = re.compile(
@@ -29,14 +29,12 @@ _WRITE_PREFIX = re.compile(
 _WRITE_IN_CTE = re.compile(r"\b(INSERT|UPDATE|DELETE|MERGE)\b", re.IGNORECASE)
 
 
-def _is_write_sql(sql: str, dialect: Dialect | str | None = None) -> bool:
+def _is_write_sql(sql: str) -> bool:
     """Return True for DML/DDL, including ``WITH … INSERT/UPDATE/DELETE``.
 
-    Leading SQL comments are stripped with the shared dialect-aware scanner so
-    nested Postgres block comments and MySQL ``#`` / ``--`` comments still route
-    writes (including ``UPDATE … RETURNING`` via ``fetch_*``) to primary.
+    Expects SQL whose comments were already removed by ``strip_comments``.
     """
-    stripped = strip_leading_sql_comments(sql, dialect)
+    stripped = sql.lstrip()
     if _WRITE_PREFIX.search(stripped):
         return True
     return stripped.upper().startswith("WITH") and _WRITE_IN_CTE.search(stripped) is not None
@@ -90,7 +88,8 @@ class RoutingAdapter:
         return self._replicas[next(self._rr)]
 
     def _read_target(self, sql: str) -> DBAdapter:
-        if _LOCK_CLAUSE.search(sql) or _is_write_sql(sql, self.dialect):
+        code = strip_comments(sql, getattr(self._primary, "dialect", None))
+        if _LOCK_CLAUSE.search(code) or _is_write_sql(code):
             return self._primary
         return self._pick_replica()
 

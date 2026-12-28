@@ -28,7 +28,7 @@ from atla.expressions import (
     SubqueryExpr,
     UnaryOp,
 )
-from atla.sql_scan import iter_raw_code_spans, scan_options
+from atla.sql_scan import iter_sql_spans, scan_rules
 
 
 class _UnboundSlot:
@@ -401,53 +401,20 @@ class SQLCompiler:
         self.write(node.sql)
 
 
-def _raw_scan_options(dialect: Dialect) -> tuple[bool, bool, bool]:
-    """Return ``(mysql_backslash, nested_block_comments, hash_line_comments)``."""
-    return scan_options(dialect)
-
-
-def _iter_raw_code_spans(
-    sql: str,
-    *,
-    mysql_backslash: bool,
-    nested_block_comments: bool,
-    hash_line_comments: bool = False,
-) -> list[tuple[bool, str]]:
-    """Split SQL into ``(is_code, text)`` spans, skipping literals/comments."""
-    return iter_raw_code_spans(
-        sql,
-        mysql_backslash=mysql_backslash,
-        nested_block_comments=nested_block_comments,
-        hash_line_comments=hash_line_comments,
-    )
-
-
 def _collect_raw_placeholders(sql: str, dialect: Dialect) -> list[int]:
     """Collect placeholder indexes found outside literals/comments."""
-    mysql_backslash, nested_comments, hash_comments = _raw_scan_options(dialect)
     placeholders: list[int] = []
-    for is_code, span in _iter_raw_code_spans(
-        sql,
-        mysql_backslash=mysql_backslash,
-        nested_block_comments=nested_comments,
-        hash_line_comments=hash_comments,
-    ):
-        if is_code:
+    for kind, span in iter_sql_spans(sql, scan_rules(dialect)):
+        if kind == "code":
             _scan_code_span(span, dialect.positional_style, placeholders)
     return placeholders
 
 
 def _rebind_dollar_placeholders(sql: str, rebound: list[str], dialect: Dialect) -> str:
     """Rewrite `$n` placeholders outside literals/comments using rebound tokens."""
-    mysql_backslash, nested_comments, hash_comments = _raw_scan_options(dialect)
     out: list[str] = []
-    for is_code, span in _iter_raw_code_spans(
-        sql,
-        mysql_backslash=mysql_backslash,
-        nested_block_comments=nested_comments,
-        hash_line_comments=hash_comments,
-    ):
-        if is_code:
+    for kind, span in iter_sql_spans(sql, scan_rules(dialect)):
+        if kind == "code":
             out.append(
                 re.sub(
                     r"\$(\d+)",
